@@ -255,6 +255,11 @@ def build_category_prompt(category: dict, query: str, gt: str,
 
 def call_llm(prompt: str, config: dict) -> dict:
     """调用配置的 LLM API"""
+    # 调用间隔，避免触发 API 限流
+    call_delay = config.get("batch", {}).get("call_delay_seconds", 0.3)
+    if call_delay > 0:
+        time.sleep(call_delay)
+
     model_cfg = config["primary_model"]
     headers = {
         "Authorization": f"Bearer {model_cfg['api_key']}",
@@ -280,10 +285,11 @@ def call_llm(prompt: str, config: dict) -> dict:
             return {"success": True, "content": content}
         except Exception as e:
             if attempt < config.get("batch", {}).get("retry_count", 2):
-                delay = config.get("batch", {}).get("retry_delay_seconds", 1)
+                delay = config.get("batch", {}).get("retry_delay_seconds", 1) * (2 ** attempt)
                 time.sleep(delay)
             else:
                 return {"success": False, "error": str(e)}
+    return {"success": False, "error": "max retries exceeded"}
 
 
 def parse_llm_response(content: str, expected_dims: list) -> list:
