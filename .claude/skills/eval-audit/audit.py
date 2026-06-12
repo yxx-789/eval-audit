@@ -118,6 +118,12 @@ def read_rows(path: str, model_info: list, limit: int = None) -> list:
     headers = [cell.value for cell in ws[1]]
     query_col = headers.index("query") + 1 if "query" in headers else None
     gt_col = headers.index("Ground_Truth") + 1 if "Ground_Truth" in headers else None
+    # 业务评估详情列（可能为 eb5.1业务评估详情 或 业务评估详情）
+    biz_col = None
+    for h in headers:
+        if h and "业务评估详情" in str(h):
+            biz_col = headers.index(h) + 1
+            break
 
     rows = []
     for row_idx in range(2, ws.max_row + 1):
@@ -127,11 +133,13 @@ def read_rows(path: str, model_info: list, limit: int = None) -> list:
         query = ws.cell(row=row_idx, column=query_col).value if query_col else ""
         gt = ws.cell(row=row_idx, column=gt_col).value if gt_col else ""
 
+        biz_eval = ws.cell(row=row_idx, column=biz_col).value if biz_col else ""
         row_data = {
             "row": row_idx,
             "uid": uid,
             "query": str(query) if query else "",
             "gt": str(gt) if gt else "",
+            "biz_eval": str(biz_eval) if biz_eval else "",
             "models": [],
         }
 
@@ -143,7 +151,7 @@ def read_rows(path: str, model_info: list, limit: int = None) -> list:
             checklist = None
             if detail_str:
                 try:
-                    checklist = json.loads(str(detail_str))
+                    checklist = json.loads(str(detail_str), strict=False)
                 except json.JSONDecodeError:
                     checklist = {"parse_error": True, "raw": str(detail_str)[:500]}
 
@@ -482,6 +490,19 @@ def _generate_suggestions(meta: dict) -> str:
             f"建议人工对比各模型结论与GT的一致性。"
         )
 
+    # 业务评估一致性
+    if meta.get("7.1", {}).get("result") in ("no", "部分"):
+        counter += 1
+        suggestions.append(
+            f"建议{counter}(业务评估一致性-7.1): 自动评分与人工业务评估结论不一致。"
+            f"自动打分逻辑: {meta['7.1'].get('note', '')[:100]}。建议复核自动评估体系的Checklist和打分逻辑。"
+        )
+    if meta.get("7.2", {}).get("result") not in ("n/a", "yes", "需人工判断"):
+        counter += 1
+        suggestions.append(
+            f"建议{counter}(业务评估一致性-7.2): 根因分析: {meta['7.2'].get('note', '')[:150]}"
+        )
+
     return "\n".join(suggestions) if suggestions else "无需修改"
 
 
@@ -499,6 +520,7 @@ def print_summary(rows_data: list, model_info: list):
         "4.1": "描述可操作性", "4.2": "模糊描述", "4.3": "检查点重叠",
         "5.1": "逻辑分组", "5.2": "可合并项",
         "6.1": "GT冲突",
+        "7.1": "业务评估一致性", "7.2": "不一致根因",
     }
 
     dim_counts = {k: {"no": 0, "部分": 0, "需人工判断": 0} for k in dim_names}
@@ -572,8 +594,8 @@ def process_row(categories: list, config: dict, row_data: dict,
         return results
 
     for cat in categories:
-        # 跳过 gt_quality — 6.1 维度由 resolve_6_1_cross_model 统一处理
-        if cat.get("id") == "gt_quality":
+        # 跳过 gt_quality 和 business_alignment — 由跨模型/跨评估后处理统一处理
+        if cat.get("id") in ("gt_quality", "business_alignment"):
             continue
 
         prompt = build_category_prompt(cat, query, gt, response, checklist)
@@ -665,6 +687,85 @@ def resolve_6_1_cross_model(config: dict, row_data: dict,
             "note": f"跨模型6.1判定失败: {llm_result.get('error', 'unknown')[:100]}"}
 
 
+def resolve_7_business_alignment(config: dict, row_data: dict,
+                                 model_info: list, categories: list) -> dict:
+    """
+    跨评估一致性判定 7.1+7.2:
+    对比自动打分(checklist→score)与人工业务评估(eb5.1业务评估详情)的结论是否一致。
+    返回 {'7.1': {...}, '7.2': {...}}
+    """
+    biz_cat = None
+    for cat in categories:
+        if cat.get("id") == "business_alignment":
+            biz_cat = cat
+            break
+    if not biz_cat:
+        return {"7.1": {"result": "n/a", "confidence": "低", "note": "未找到business_alignment维度"},
+                "7.2": {"result": "n/a", "confidence": "低", "note": ""}}
+
+    biz_eval = row_data.get("biz_eval", "")
+    if not biz_eval or biz_eval.strip() == "":
+        return {"7.1": {"result": "n/a", "confidence": "高", "note": "无人工业务评估数据"},
+                "7.2": {"result": "n/a", "confidence": "高", "note": "无人工业务评估数据，7.2不适用"}}
+
+    # 组装各模型的自动评分信息
+    auto_scores_text = ""
+    for m_data in row_data.get("models", []):
+        score = None
+        checklist = m_data.get("checklist", {})
+        if checklist and isinstance(checklist, dict):
+            score = checklist.get("final_score", "N/A")
+        auto_scores_text += f"\n- {m_data['name']}: 自动评分={score}"
+
+    prompt = f"""你是一个评估体系质检员。请对比自动评估结论与人工业务评估结论是否一致。
+
+## 题目
+{row_data['query']}
+
+## 标准答案 (GT)
+{row_data['gt']}
+
+## 各模型自动评估结果
+{auto_scores_text}
+
+## 人工业务评估
+{biz_eval}
+
+## 判定任务
+
+### 维度 7.1: 自动打分与人工业务评估结论是否一致？
+{biz_cat['dimensions'][0]['rubric']}
+
+### 维度 7.2: 若不一致，根因是什么？
+{biz_cat['dimensions'][1]['rubric']}
+
+## 输出格式
+
+严格输出两行 JSON（不要输出其他内容）：
+
+{{"dimension_id": "7.1", "result": "yes|no|部分|n/a", "confidence": "高|中|低", "note": "判定依据，说明两者的结论对比"}}
+{{"dimension_id": "7.2", "result": "根因类别|n/a", "confidence": "高|中|低", "note": "若7.1非yes，说明根因分析；若7.1为yes，填n/a"}}"""
+
+    llm_result = call_llm(prompt, config)
+    if llm_result["success"]:
+        parsed = parse_llm_response(llm_result["content"], biz_cat["dimensions"])
+        result = {}
+        for p in parsed:
+            dim_id = p.get("dimension_id", "")
+            if dim_id in ("7.1", "7.2"):
+                result[dim_id] = p
+        if "7.1" not in result:
+            result["7.1"] = {"result": "需人工判断", "confidence": "低", "note": "解析失败"}
+        if "7.2" not in result:
+            result["7.2"] = {"result": "需人工判断", "confidence": "低", "note": "解析失败"}
+        return result
+
+    return {"7.1": {"result": "需人工判断", "confidence": "低",
+                    "note": f"LLM调用失败: {llm_result.get('error', 'unknown')[:100]}"},
+            "7.2": {"result": "需人工判断", "confidence": "低",
+                    "note": f"LLM调用失败: {llm_result.get('error', 'unknown')[:100]}"}}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Meta-Eval Auditor")
     parser.add_argument("--mode", choices=["scan", "audit"], required=True,
@@ -707,11 +808,11 @@ def main():
 
     output_path = args.output or args.input
 
-    # 排除 gt_quality 后的 category 数量
-    eval_categories = [c for c in categories if c.get("id") != "gt_quality"]
-    total = len(rows) * len(info["models"]) * len(eval_categories) + len(rows)  # +1 per row for cross-model 6.1
+    # 排除 gt_quality 和 business_alignment 后的 category 数量（这两个由跨模型/跨评估后处理）
+    eval_categories = [c for c in categories if c.get("id") not in ("gt_quality", "business_alignment")]
+    total = len(rows) * len(info["models"]) * len(eval_categories) + len(rows) * 2  # +2 per row: 6.1 cross-model + 7.x business alignment
     print(f"\n开始核验 ({len(rows)}条 × {len(info['models'])}模型 "
-          f"× {len(eval_categories)}category + {len(rows)}次跨模型6.1 = {total} 次LLM调用)...\n")
+          f"× {len(eval_categories)}category + {len(rows)}×2跨检查 = {total} 次LLM调用)...\n")
 
     processed = 0
     for rd in rows:
@@ -721,9 +822,12 @@ def main():
             cat_results = process_row(categories, config, rd, m_data)
             model_results[m_data["name"]] = cat_results
 
-        # 跨模型判定 6.1（所有模型的回答一起传给 LLM）
+        # 跨模型判定 6.1
         cross_6_1 = resolve_6_1_cross_model(config, rd, info["models"], categories)
         conf_6_1 = derive_confidence(cross_6_1, "6.1")
+
+        # 跨评估一致性判定 7.1 + 7.2
+        biz_check = resolve_7_business_alignment(config, rd, info["models"], categories)
 
         # 聚合
         all_models_meta = {}
@@ -740,12 +844,21 @@ def main():
                             "note": r.get("note", ""),
                         }
 
-            # 注入跨模型 6.1 判定结果（所有模型共享同一结果）
+            # 注入跨模型 6.1（所有模型共享同一结果）
             meta["6.1"] = {
                 "result": cross_6_1.get("result", "需人工判断"),
                 "confidence": conf_6_1["confidence"],
                 "note": cross_6_1.get("note", ""),
             }
+            # 注入跨评估一致性 7.1 + 7.2（所有模型共享同一结果）
+            for dim_7 in ("7.1", "7.2"):
+                v7 = biz_check.get(dim_7, {})
+                conf_7 = derive_confidence(v7, dim_7)
+                meta[dim_7] = {
+                    "result": v7.get("result", "需人工判断"),
+                    "confidence": conf_7["confidence"],
+                    "note": v7.get("note", ""),
+                }
 
             # 问题汇总
             issues = []
