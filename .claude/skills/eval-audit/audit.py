@@ -352,7 +352,7 @@ def aggregate_results(all_results: list, model_info: list) -> dict:
     # 生成问题汇总
     issues = []
     for dim_id, v in sorted(meta.items()):
-        if v["result"] in ("no", "部分"):
+        if v["result"] in ("no", "部分", "需人工判断"):
             issues.append(f"{dim_id}({v['result']}): {v['note'][:80]}")
 
     issues_summary = ";\n".join(issues) if issues else "无"
@@ -469,11 +469,17 @@ def _generate_suggestions(meta: dict) -> str:
         )
 
     # GT质量
-    if meta.get("6.1", {}).get("result") in ("no", "需人工判断"):
+    if meta.get("6.1", {}).get("result") == "no":
         counter += 1
         suggestions.append(
-            f"建议{counter}(GT质量-6.1): GT可能与多模型独立判断存在冲突，"
+            f"建议{counter}(GT质量-6.1): GT与多模型独立判断存在冲突，"
             f"建议业务方复核GT准确性。{meta['6.1'].get('note', '')}"
+        )
+    elif meta.get("6.1", {}).get("result") == "需人工判断":
+        counter += 1
+        suggestions.append(
+            f"建议{counter}(GT质量-6.1): 无法自动判定GT是否一致（{meta['6.1'].get('note', '')[:80]}），"
+            f"建议人工对比各模型结论与GT的一致性。"
         )
 
     return "\n".join(suggestions) if suggestions else "无需修改"
@@ -501,18 +507,22 @@ def print_summary(rows_data: list, model_info: list):
 
     for rd in rows_data:
         try:
-            meta = json.loads(rd.get("meta_json", "{}"))
+            all_models = json.loads(rd.get("meta_json", "{}"))
         except json.JSONDecodeError:
             continue
-        for dim_id, v in meta.items():
-            total_dims += 1
-            result = v.get("result", "")
-            if result in ("no", "部分", "需人工判断"):
-                if dim_id in dim_counts:
-                    dim_counts[dim_id][result] = dim_counts[dim_id].get(result, 0) + 1
-            conf = v.get("confidence", "中")
-            if conf in conf_counts:
-                conf_counts[conf] += 1
+        # 嵌套结构: {模型名: {dim_id: {result, confidence, note}}}
+        for model_name, dims in all_models.items():
+            if not isinstance(dims, dict):
+                continue
+            for dim_id, v in dims.items():
+                total_dims += 1
+                result = v.get("result", "")
+                if result in ("no", "部分", "需人工判断"):
+                    if dim_id in dim_counts:
+                        dim_counts[dim_id][result] = dim_counts[dim_id].get(result, 0) + 1
+                conf = v.get("confidence", "中")
+                if conf in conf_counts:
+                    conf_counts[conf] += 1
 
     print(f"\n{'='*60}")
     print(f"核验完成: {total} 条样本, {len(model_info)} 个模型 ({', '.join(m['name'] for m in model_info)})")
@@ -654,7 +664,7 @@ def main():
             # 问题汇总
             issues = []
             for dim_id, v in sorted(meta.items()):
-                if v["result"] in ("no", "部分"):
+                if v["result"] in ("no", "部分", "需人工判断"):
                     issues.append(f"{dim_id}({v['result']}): {v['note'][:80]}")
             issues_summary = ";\n".join(issues) if issues else "无"
 
