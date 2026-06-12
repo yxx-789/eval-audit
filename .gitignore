@@ -1,0 +1,16 @@
+# Excel 数据（含内部评估数据）
+*.xlsx
+*.xls
+
+# 临时文件
+.~*
+
+# Python
+__pycache__/
+*.pyc
+
+# 配置文件（含API key等敏感信息）
+config.yaml
+
+# macOS
+.DS_Store
