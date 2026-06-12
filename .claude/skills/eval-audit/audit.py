@@ -554,7 +554,7 @@ def print_summary(rows_data: list, model_info: list):
 
 def process_row(categories: list, config: dict, row_data: dict,
                 model_data: dict) -> list:
-    """处理单行单模型的 6 个 category 判定"""
+    """处理单行单模型的 category 判定（跳过 gt_quality，该维度由跨模型后处理统一判定）"""
     results = []
     query = row_data["query"]
     gt = row_data["gt"]
@@ -562,7 +562,6 @@ def process_row(categories: list, config: dict, row_data: dict,
     checklist = model_data["checklist"]
 
     if not checklist or "checklist" not in checklist:
-        # Checklist 不可解析，返回空结果
         for cat in categories:
             results.append([{
                 "dimension_id": d["id"],
@@ -573,6 +572,10 @@ def process_row(categories: list, config: dict, row_data: dict,
         return results
 
     for cat in categories:
+        # 跳过 gt_quality — 6.1 维度由 resolve_6_1_cross_model 统一处理
+        if cat.get("id") == "gt_quality":
+            continue
+
         prompt = build_category_prompt(cat, query, gt, response, checklist)
         llm_result = call_llm(prompt, config)
 
@@ -580,7 +583,6 @@ def process_row(categories: list, config: dict, row_data: dict,
             parsed = parse_llm_response(llm_result["content"], cat["dimensions"])
             results.append(parsed)
         else:
-            # LLM 调用失败，降级处理
             results.append([{
                 "dimension_id": d["id"],
                 "result": "需人工判断",
@@ -589,6 +591,78 @@ def process_row(categories: list, config: dict, row_data: dict,
             } for d in cat["dimensions"]])
 
     return results
+
+
+def resolve_6_1_cross_model(config: dict, row_data: dict,
+                            model_info: list, categories: list) -> dict:
+    """
+    跨模型判定 6.1: GT与多模型独立判断是否一致。
+    一次 LLM 调用，传入所有模型的回答，由 LLM 做结论抽取+多数票。
+    返回 {'result': ..., 'confidence': ..., 'note': ...}
+    """
+    # 找到 gt_quality category 的 rubric
+    gt_cat = None
+    for cat in categories:
+        if cat.get("id") == "gt_quality":
+            gt_cat = cat
+            break
+    if not gt_cat:
+        return {"result": "需人工判断", "confidence": "低", "note": "未找到gt_quality维度定义"}
+
+    dim = gt_cat["dimensions"][0]
+
+    # 组装所有模型的回答摘要
+    models_text = ""
+    for i, m in enumerate(model_info):
+        m_data = row_data.get("models", [])
+        if i < len(m_data):
+            response = m_data[i]["response"][:3000]
+            models_text += f"\n### 被测模型 {i+1}: {m_data[i]['name']}\n{response}\n"
+
+    if len(model_info) < 2:
+        return {
+            "result": "需人工判断",
+            "confidence": "低",
+            "note": f"仅{len(model_info)}个被测模型，无法形成多数票，需人工判断GT一致性"
+        }
+
+    prompt = f"""你是一个评估体系质检员。请判断 Ground Truth (GT) 与多个被测模型的独立判断是否一致。
+
+## 题目
+{row_data['query']}
+
+## Ground Truth (GT)
+{row_data['gt']}
+
+## 所有被测模型的回答
+{models_text}
+
+## 判定任务
+
+{dim['description']}
+
+{dim['rubric']}
+
+## 输出格式
+
+输出一行 JSON（不要输出其他内容）：
+
+{{"dimension_id": "6.1", "result": "yes|no|需人工判断", "confidence": "高|中|低", "note": "判定依据，列出每个模型与GT的对比结论"}}
+
+注意：
+- 有 ≥2 个模型且它们结论一致且均与GT不一致 → result = no (GT可疑)
+- 仅1个模型与GT不一致 → result = yes (该模型自身错误)
+- 所有模型都与GT一致 → result = yes
+- 即使有2个以上模型，如果模型之间结论不一致，无法形成清晰多数→ result = 需人工判断"""
+
+    llm_result = call_llm(prompt, config)
+    if llm_result["success"]:
+        parsed = parse_llm_response(llm_result["content"], [dim])
+        if parsed:
+            return parsed[0]
+
+    return {"result": "需人工判断", "confidence": "低",
+            "note": f"跨模型6.1判定失败: {llm_result.get('error', 'unknown')[:100]}"}
 
 
 def main():
@@ -633,9 +707,11 @@ def main():
 
     output_path = args.output or args.input
 
-    total = len(rows) * len(info["models"]) * len(categories)
+    # 排除 gt_quality 后的 category 数量
+    eval_categories = [c for c in categories if c.get("id") != "gt_quality"]
+    total = len(rows) * len(info["models"]) * len(eval_categories) + len(rows)  # +1 per row for cross-model 6.1
     print(f"\n开始核验 ({len(rows)}条 × {len(info['models'])}模型 "
-          f"× {len(categories)}category = {total} 次LLM调用)...\n")
+          f"× {len(eval_categories)}category + {len(rows)}次跨模型6.1 = {total} 次LLM调用)...\n")
 
     processed = 0
     for rd in rows:
@@ -645,8 +721,11 @@ def main():
             cat_results = process_row(categories, config, rd, m_data)
             model_results[m_data["name"]] = cat_results
 
-        # 聚合: 将每个模型的结果合并为一条 15 维判定
-        # 对每条数据的模型结果做汇总
+        # 跨模型判定 6.1（所有模型的回答一起传给 LLM）
+        cross_6_1 = resolve_6_1_cross_model(config, rd, info["models"], categories)
+        conf_6_1 = derive_confidence(cross_6_1, "6.1")
+
+        # 聚合
         all_models_meta = {}
         for model_name, cat_results in model_results.items():
             meta = {}
@@ -660,6 +739,13 @@ def main():
                             "confidence": conf_info["confidence"],
                             "note": r.get("note", ""),
                         }
+
+            # 注入跨模型 6.1 判定结果（所有模型共享同一结果）
+            meta["6.1"] = {
+                "result": cross_6_1.get("result", "需人工判断"),
+                "confidence": conf_6_1["confidence"],
+                "note": cross_6_1.get("note", ""),
+            }
 
             # 问题汇总
             issues = []
